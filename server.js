@@ -521,6 +521,63 @@ const TOOLS = [
     },
   },
   {
+    name: 'browser_wake',
+    description: 'Keep a background/minimized tab awake: CDP focus emulation + Page lifecycle=active, so the page keeps running JS and (unlike captureVisibleTab) can still be screenshotted while Edge stays minimized. Costs a "being debugged" infobar on that tab until browser_rest (or keepMs expires). Requires extension v0.5.0+.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Target tab ID' },
+        keepMs: { type: 'number', description: 'Auto-release after N ms (default 600000 = 10 min; 0 = keep attached until browser_rest)' },
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'browser_rest',
+    description: 'Release the debugger held by browser_wake for a tab (removes the "being debugged" infobar).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Target tab ID' },
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'browser_shot_cdp',
+    description: 'Screenshot via CDP Page.captureScreenshot - works while the Edge window is minimized or the tab is in the background (captureVisibleTab does not). Returns base64 PNG.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Target tab ID' },
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'browser_shot_save',
+    description: 'Screenshot to FILE, not to context: CDP capture as JPEG q70, width capped at 1280 px by default. Returns only {path,bytes,width,height}. Prefer this over base64 screenshots for AI-side inspection (avoids 413 and quota burn).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Target tab ID' },
+        quality: { type: 'number', description: 'JPEG quality 30-90 (default 70)' },
+        maxWidth: { type: 'number', description: 'Max width in px (default 1280; 0 = original)' },
+        format: { type: 'string', enum: ['jpeg', 'png'], description: 'Default jpeg' },
+        dir: { type: 'string', description: 'Output directory (default: <tmpdir>/browser-bridge-mcp/shots or BRIDGE_SAVE_DIRS)' },
+        fullPage: { type: 'boolean', description: 'Render the whole document (not just the viewport) - use when the browser window is small/narrow. maxWidth then acts as a width cap.' },
+        vw: { type: 'number', description: 'Emulate this viewport width for the shot (does not resize the real window). Useful for 100vh app UIs.' },
+        vh: { type: 'number', description: 'Emulate this viewport height for the shot.' },
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'browser_health',
+    description: 'Health/version check: server version, pid, uptime, port, extension version, tab count. Cheap; use it before blaming a page for a timeout.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
     name: 'browser_click_real',
     description: 'Click with a REAL mouse event via CDP (isTrusted=true). Use when synthetic browser_click is silently ignored - antd5 modals, close buttons, anything listening for pointer sequences. Costs a brief "being debugged" infobar.',
     inputSchema: {
@@ -662,6 +719,33 @@ const TOOLS = [
       required: ['tabId'],
     },
   },
+  {
+    name: 'browser_eval_save',
+    description: 'Evaluate JS in the page and write the returned data straight to a local file, bypassing the AI context. Only whitelisted directories are allowed. Returns a small receipt (path/bytes/chars/elapsedMs), never the payload.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Target tab ID' },
+        code: { type: 'string', description: 'JavaScript to evaluate; its result is written to file' },
+        path: { type: 'string', description: 'Absolute destination path inside an allowed directory' },
+        world: { type: 'string', enum: ['ISOLATED', 'MAIN'], description: 'JS world (default: ISOLATED)' },
+      },
+      required: ['tabId', 'code', 'path'],
+    },
+  },
+  {
+    name: 'browser_call_timed',
+    description: 'Call another browser tool with timing. Returns that tool result plus _timing (elapsedMs/bytes/at) and optionally appends a JSONL line to a log file.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Tool name to call, e.g. browser_eval' },
+        args: { type: 'object', description: 'Arguments for that tool' },
+        logPath: { type: 'string', description: 'Optional absolute JSONL log path inside an allowed directory' },
+      },
+      required: ['name', 'args'],
+    },
+  },
 ];
 
 // ── HTTP command queue ────────────────────────────────────────────────
@@ -674,8 +758,51 @@ const TOOLS = [
 const pendingQueue = [];
 const pendingResults = new Map();
 const longPollWaiters = [];
+// 页签级 busy 熔断：同一页签同一时刻只允许一个在途调用，避免重页签上排队干等。
+// 2026-11-26 修（Sonnet 诊断）：原来存的是时间戳，拿不到"谁占着锁、占多久"，
+//   而且 busy 的 elapsedMs 硬编码 0；更关键的是 eval 永不返回时 finally 不执行，
+//   锁永久卡死 —— 这就是 busy:true 卡死的根因。
+//   现在存 lease 对象 + 看门狗到期强制释放并给调用方补结果。
+const tabBusy = new Map();
+const LEASE_MS = 20000;
 const LONG_POLL_MS = 25000;
 let queueSeq = 0;
+
+// 2026-11-26 修（Sonnet 诊断）：这两行原来写在 handleHttp 函数体里，每来一个 HTTP
+//   请求就新建一次 Map —— /commands 永远看不到别的在途请求，"强制清除"形同摆设。
+//   提到模块顶层后，/commands 才真的能看到全部在途。
+const inflight = new Map();
+let inflightSeq = 0;
+
+// 看门狗：每秒扫一次，租约到期的页签强制释放，并且一定给原调用方一个结果。
+// 补的结果带 maybeExecuted:true —— eval 可能已经产生副作用，上层不能当"没发生"去重试。
+// 2026-11-26 修②（Sonnet 复核，确定的 bug）：原来按 lease.cmdId 摘队列是死代码 ——
+//   pendingQueue 里的 id 是 enqueue 生成的 'q'+n，lease.cmdId 是 /tool 的 'c'+n，永不相等，
+//   findIndex 恒为 -1。改成按页签摘：enqueue 推入结构是 {id, method, params}，eval 的 params 带 tabId。
+let watchdogFires = 0;
+let staleResults = 0;
+setInterval(() => {
+  const now = Date.now();
+  for (const [tabId, lease] of tabBusy) {
+    if (!lease || now <= lease.deadline) continue;
+    const secs = Math.round((now - lease.t0) / 1000);
+    watchdogFires++;
+    // 取消入口放在 lease 自己身上（browser_eval 内部 race），不依赖 inflight / cid
+    if (typeof lease.reject === 'function') {
+      try {
+        lease.reject(Object.assign(new Error('watchdog: lease expired after ' + secs + 's (maybe executed)'),
+          { watchdog: true, maybeExecuted: true }));
+      } catch (e) {}
+    }
+    // 按页签摘掉还没被扩展取走的同页签命令（原来是按 cmdId，永远摘不到）
+    for (let i = pendingQueue.length - 1; i >= 0; i--) {
+      const p = pendingQueue[i] && pendingQueue[i].params;
+      if (p && String(p.tabId) === String(tabId)) pendingQueue.splice(i, 1);
+    }
+    tabBusy.delete(tabId);
+    console.error('[bridge] watchdog released tab ' + tabId + ' after ' + secs + 's lease');
+  }
+}, 1000).unref();
 
 function json(res, obj, extra) {
   res.writeHead(200, Object.assign({
@@ -703,12 +830,18 @@ function dropStaleWaiter(clientId) {
   }
 }
 
-function enqueue(method, params, timeoutMs = 12000) {
+function enqueue(method, params, timeoutMs = 45000) {
   return new Promise((resolve, reject) => {
     const id = 'q' + ++queueSeq;
+    const t0 = Date.now();
     const timer = setTimeout(() => {
       pendingResults.delete(id);
-      reject(new Error(`queue timeout: ${method}`));
+      // 2026-11-26 修（Sonnet 诊断）：原来只删了结果，没把命令从队列摘下 ——
+      //   SW 睡着时超时的命令会留在队列里，醒来后照样执行，结果没人收（幽灵命令）。
+      const qi = pendingQueue.findIndex((c) => c.id === id);
+      if (qi !== -1) pendingQueue.splice(qi, 1);
+      console.error(`[bridge] queue slow: ${method} gave up after ${Math.round((Date.now() - t0) / 1000)}s (SW may be asleep; dropped from queue)`);
+      reject(new Error(`queue timeout: ${method} (${Math.round((Date.now() - t0) / 1000)}s; SW asleep?)`));
     }, timeoutMs);
     pendingResults.set(id, {
       resolve: (v) => { clearTimeout(timer); resolve(v); },
@@ -741,13 +874,17 @@ function handleHttp(req, res, url) {
     const stick = stickyRoute();
     json(res, {
       ok: true,
-      name: 'opencode-browser-bridge',
+      name: 'browser-bridge-mcp',
       ws: bridge.isConnected(),
       pending: pendingQueue.length,
       waiters: longPollWaiters.length,
       sticky: stick || 'none',
       stickyAgeSec: stick ? Math.round((Date.now() - (lastSuccessAt[stick] || 0)) / 1000) : 0,
       extAuth: extTokenSeen,
+      tabBusy: tabBusy.size,
+      inflight: inflight.size,
+      watchdogFires,
+      staleResults,
     });
     return;
   }
@@ -782,6 +919,9 @@ function handleHttp(req, res, url) {
     return;
   }
 
+  // ── 2026-10-15: in-flight 命令注册表（老板令：pending 列表 + 强制清除）──
+  // 2026-11-26：Map 与 seq 已提到模块顶层（原来写在这里，每请求新建一次，等于没有）。
+
   if (url.pathname === '/tool' && req.method === 'POST') {
     if (req.headers['x-bridge-token'] !== BRIDGE_TOKEN) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -791,13 +931,66 @@ function handleHttp(req, res, url) {
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', async () => {
+      const cid = 'c' + (++inflightSeq);
+      let entry = null;
       try {
         const { name, arguments: args } = JSON.parse(body);
-        const result = await callTool(name, args || {});
+        entry = { id: cid, name: name, tab: args && args.tabId != null ? args.tabId : null, start: Date.now(), cancel: null };
+        inflight.set(cid, entry);
+        const result = await Promise.race([
+          callTool(name, args || {}, cid),
+          new Promise((resolve, reject) => { entry.cancel = (why) => reject(new Error('cancelled: ' + (why || 'by /commands/cancel'))); }),
+        ]);
+        inflight.delete(cid);
         json(res, { ok: true, result });
       } catch (err) {
-        json(res, { ok: false, error: err.message });
+        if (entry) inflight.delete(cid);
+        json(res, {
+          ok: false,
+          error: err.message,
+          cancelled: String((err && err.message) || '').indexOf('cancelled') === 0,
+          // 2026-11-26（Sonnet 复核）：结构化字段带出去，上层不用靠 message 字符串猜
+          watchdog: !!(err && err.watchdog),
+          maybeExecuted: !!(err && err.maybeExecuted),
+        });
       }
+    });
+    return;
+  }
+
+  // 查看待决命令：GET /commands（x-bridge-token）
+  if (url.pathname === '/commands' && req.method === 'GET') {
+    if (req.headers['x-bridge-token'] !== BRIDGE_TOKEN) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+      return;
+    }
+    const now = Date.now();
+    const list = [...inflight.values()].map((e) => ({
+      id: e.id, name: e.name, tab: e.tab, ageSec: Math.round((now - e.start) / 1000),
+    }));
+    json(res, { ok: true, inflight: list, hint: 'POST /commands/cancel {"id":"cN"} or {"all":true} to force-clear' }, CORS);
+    return;
+  }
+
+  // 强制清除：POST /commands/cancel {"id":"cN"} 或 {"all":true}
+  if (url.pathname === '/commands/cancel' && req.method === 'POST') {
+    if (req.headers['x-bridge-token'] !== BRIDGE_TOKEN) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+      return;
+    }
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      let n = 0;
+      try {
+        const { id, all } = JSON.parse(body || '{}');
+        for (const [k, e] of inflight) {
+          if (all || e.id === id) { if (e.cancel) e.cancel('by /commands/cancel'); n++; }
+        }
+      } catch {}
+      json(res, { ok: true, cancelled: n }, CORS);
     });
     return;
   }
@@ -818,6 +1011,10 @@ function handleHttp(req, res, url) {
           pendingResults.delete(msg.id);
           if (msg.error) entry.reject(new Error(msg.error));
           else entry.resolve(msg.result);
+        } else {
+          // 2026-11-26（Sonnet 复核）：过期/未知 id 一律安静丢弃并计数 ——
+          //   这个数就是"撕裂"（看门狗已判定、扩展晚回包）发生频率的证据。
+          staleResults++;
         }
       } catch {}
       json(res, { ok: true }, CORS);
@@ -935,7 +1132,8 @@ async function call(method, params, cliCmd, cliArg) {
         r = await bridge.call(method, params);
         if (r && r.__error) throw new Error(r.__error);
       } else if (route === 'queue') {
-        r = await enqueue(method, params, 8000);
+        // 2026-11-23：SW 休眠时 15s 不够（alarms 最快 30–60s 才醒），45s 才覆盖一次唤醒周期
+        r = await enqueue(method, params, 45000);
       } else {
         r = await callCli(cliCmd, cliArg);
       }
@@ -977,7 +1175,17 @@ async function resolveTabId(explicit) {
 // ok:true but the renderer throttles synthetic and even CDP-real clicks/keys.
 // Wrap every input operation: switch to the target -> act -> switch back to
 // what the user was reading.
-async function withForeground(tabId, fn) {
+//
+// 2026-11-21 静默模式（老板令：桥不许抢前台）：
+//   默认不再切换页签（切换会让 Edge 窗口跳到最前，打断老板）。
+//   如某项必须切前台（captureVisibleTab 截图），传 opts.mustSwitch = true。
+//   想恢复旧行为：环境变量 BRIDGE_FOREGROUND=1。
+const KEEP_FOREGROUND = process.env.BRIDGE_FOREGROUND === '1';
+async function withForeground(tabId, fn, opts) {
+  const mustSwitch = (opts && opts.mustSwitch) || KEEP_FOREGROUND;
+  if (!mustSwitch) {
+    return { result: await fn(), switched: false, silent: true };
+  }
   const tabs = await call('list_tabs', {}, 'list_tabs', {});
   const target = tabs.find((t) => t.id === tabId);
   if (!target) throw new Error(`tab not found: ${tabId}`);
@@ -1001,29 +1209,114 @@ async function withForeground(tabId, fn) {
   }
 }
 
-async function callTool(name, args) {
+// ── Bridge upgrade 2026-11-18: local save path guard ───────────────────
+// Only these roots may be written by browser_eval_save / browser_call_timed.
+// The AI never sees file contents, only a small receipt.
+const DEFAULT_SAVE_ROOT = path.resolve(os.tmpdir(), 'browser-bridge-mcp');
+const EXTRA_SAVE_ROOTS = (process.env.BRIDGE_SAVE_DIRS || '')
+  .split(path.delimiter)
+  .map((s) => s.trim())
+  .filter(Boolean)
+  .map((p) => path.resolve(p));
+const BRIDGE_SAVE_ROOTS = [DEFAULT_SAVE_ROOT, ...EXTRA_SAVE_ROOTS];
+
+function bridgeSavePath(p) {
+  if (typeof p !== 'string' || !p.trim()) throw new Error('path required');
+  const abs = path.resolve(p);
+  const ok = BRIDGE_SAVE_ROOTS.some((root) => {
+    const rel = path.relative(root, abs);
+    return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  });
+  if (!ok) {
+    throw new Error('path outside allowed directories (default: <tmpdir>/browser-bridge-mcp or BRIDGE_SAVE_DIRS)');
+  }
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  return abs;
+}
+
+// ── 2026-11-22: navigate/new_tab 等页面真正加载完再回 ok ─────────────
+// 旧行为：chrome.tabs.update 一发就返回，紧接着的 eval 还停在上一页
+// （readyState=loading / 页面全局 undefined），看起来像"桥坏了"。
+async function waitTabReady(tabId, expectUrl, timeoutMs = 15000) {
+  const t0 = Date.now();
+  let last = null;
+  let sawLoading = false;
+  while (Date.now() - t0 < timeoutMs) {
+    try {
+      const t = await call('get_tab', { tabId }, 'get_tab', { tabId });
+      last = t;
+      if (t && t.status === 'loading') sawLoading = true;
+      const urlOk = !expectUrl || (t && t.url === expectUrl);
+      if (t && t.status === 'complete' && (urlOk || sawLoading)) {
+        return { tab: t, waitedMs: Date.now() - t0 };
+      }
+    } catch (e) { /* 页签切换瞬间 get 可能失败，继续轮询 */ }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return { tab: last, waitedMs: Date.now() - t0, timedOut: true };
+}
+
+async function callTool(name, args, cid) {
   switch (name) {
     case 'browser_list_tabs': {
-      const tabs = await call('list_tabs', {}, 'list_tabs', {});
-      return tabs.map((t) => ({
-        id: t.id,
-        title: t.title,
-        url: t.url,
-        active: t.active,
-        windowId: t.windowId,
-      }));
+      let lastErr = null;
+      for (let i = 0; i < 3; i++) {
+        try {
+          const tabs = await call('list_tabs', {}, 'list_tabs', {});
+          if (tabs && tabs.length) {
+            return tabs.map((t) => ({
+              id: t.id,
+              title: t.title,
+              url: t.url,
+              active: t.active,
+              windowId: t.windowId,
+            }));
+          }
+        } catch (e) {
+          lastErr = e;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      // 仍为空：先唤醒一次再查一遍（Service Worker 刚醒时 query 会正常返回 []）
+      try {
+        const anyTab = await call('list_tabs', {}, 'list_tabs', {});
+        if (anyTab && anyTab.length === 0) {
+          await call('wake', {}, 'wake', {}).catch(() => {});
+          const again = await call('list_tabs', {}, 'list_tabs', {});
+          if (again && again.length) {
+            return again.map((t) => ({ id: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId }));
+          }
+        }
+      } catch (e) { lastErr = e; }
+      throw lastErr || new Error('list_tabs returned no tabs after retries');
     }
 
     case 'browser_navigate': {
       await call('navigate', { tabId: args.tabId, url: args.url },
         'navigate', { tabId: args.tabId, url: args.url });
-      return { ok: true, url: args.url };
+      const ready = await waitTabReady(args.tabId, args.url);
+      return {
+        ok: !ready.timedOut,
+        url: (ready.tab && ready.tab.url) || args.url,
+        title: (ready.tab && ready.tab.title) || '',
+        status: (ready.tab && ready.tab.status) || 'unknown',
+        waitedMs: ready.waitedMs,
+        timedOut: !!ready.timedOut,
+      };
     }
 
     case 'browser_new_tab': {
       const r = await call('new_tab', { url: args.url }, 'open', { url: args.url });
       const tab = Array.isArray(r) ? r[0] : r;
-      return { id: tab.id, title: tab.title, url: tab.url };
+      const ready = await waitTabReady(tab.id, args.url);
+      return {
+        id: tab.id,
+        title: (ready.tab && ready.tab.title) || tab.title || '',
+        url: (ready.tab && ready.tab.url) || tab.url || '',
+        status: (ready.tab && ready.tab.status) || 'unknown',
+        waitedMs: ready.waitedMs,
+        timedOut: !!ready.timedOut,
+      };
     }
 
     case 'browser_snapshot': {
@@ -1053,6 +1346,63 @@ async function callTool(name, args) {
     case 'browser_activate': {
       await call('activate', { tabId: args.tabId }, 'activate', { tabId: args.tabId });
       return { ok: true, tabId: args.tabId };
+    }
+
+    case 'browser_wake': {
+      const keepMs = args.keepMs === undefined ? 600000 : Number(args.keepMs);
+      const r = await call('wake', { tabId: args.tabId, keepMs }, 'wake', { tabId: args.tabId, keepMs });
+      return { ok: true, tabId: args.tabId, keepMs, ext: r };
+    }
+
+    case 'browser_rest': {
+      const r = await call('rest', { tabId: args.tabId }, 'rest', { tabId: args.tabId });
+      return { ok: true, tabId: args.tabId, ext: r };
+    }
+
+    case 'browser_health': {
+      let ext = null;
+      try { ext = await call('ping', {}, 'ping', {}); } catch (e) { ext = { ok: false, error: String((e && e.message) || e).slice(0, 160) }; }
+      let tabCount = null;
+      try { tabCount = (await call('list_tabs', {}, 'list_tabs', {})).length; } catch (e) { tabCount = 'unavailable'; }
+      return {
+        ok: !!(ext && ext.ok),
+        server: { version: VERSION, pid: process.pid, uptime_s: Math.round(process.uptime()), port: WS_PORT },
+        extension: ext,
+        tabs: tabCount,
+        busyTabs: Array.from(tabBusy.keys()),
+        waiters: longPollWaiters.length,
+      };
+    }
+
+    case 'browser_shot_cdp': {
+      const r = await call('shot_cdp', { tabId: args.tabId }, 'shot_cdp', { tabId: args.tabId });
+      return { ...(r || {}), tabId: args.tabId };
+    }
+
+    case 'browser_shot_save': {
+      // 截图落盘：只回路径与字节数，不进上下文（省流量/积分，防 413）。
+      const opts = {
+        format: args.format === 'png' ? 'png' : 'jpeg',
+        quality: args.quality || 70,
+        maxWidth: args.maxWidth === 0 ? 0 : (args.maxWidth || 1280),
+        fullPage: !!args.fullPage,
+        vw: args.vw || 0,
+        vh: args.vh || 0,
+      };
+      // cli 通道要带同一份 opts，否则走 native host 时 quality/maxWidth/fullPage 全丢。
+      const r = await call('shot_cdp', { tabId: args.tabId, opts }, 'shot_cdp', { tabId: args.tabId, opts });
+      const dataUrl = String((r && r.dataUrl) || '');
+      const b64 = dataUrl.replace(/^data:image\/[a-z]+;base64,/, '');
+      if (!b64) throw new Error('shot_save: no image data');
+      const buf = Buffer.from(b64, 'base64');
+      const ext = opts.format === 'png' ? 'png' : 'jpg';
+      const dir = args.dir || path.join(DEFAULT_SAVE_ROOT, 'shots');
+      const safeTabId = String(args.tabId ?? '0').replace(/[^a-zA-Z0-9_-]/g, '');
+      const file = bridgeSavePath(path.join(dir, 'shot_' + Date.now() + '_' + safeTabId + '.' + ext));
+      fs.writeFileSync(file, buf);
+      let width = null, height = null;
+      if (ext === 'png' && buf.length > 24) { width = buf.readUInt32BE(16); height = buf.readUInt32BE(20); }
+      return { ok: true, path: file, bytes: buf.length, format: opts.format, width, height, tabId: args.tabId };
     }
 
     case 'browser_click_real': {
@@ -1091,17 +1441,47 @@ async function callTool(name, args) {
       // window (two different tabIds used to yield an identical SHA256).
       // withForeground switches to the target, we shoot, it switches back.
       const { result: r, switched } = await withForeground(args.tabId, async () =>
-        await call('screenshot', { tabId: args.tabId }, 'shot', { tabId: args.tabId }));
+        await call('screenshot', { tabId: args.tabId }, 'shot', { tabId: args.tabId }), { mustSwitch: true });
       if (r && r.dataUrl) return { dataUrl: r.dataUrl, tabId: args.tabId, switched, restored: true };
       if (r && r.data) return { dataUrl: `data:image/png;base64,${r.data}`, tabId: args.tabId, switched, restored: true };
       throw new Error('screenshot returned no image data');
     }
 
     case 'browser_eval': {
-      const result = unwrap(await call('eval', { tabId: args.tabId, code: args.code, world: args.world },
-        'eval', { tabId: args.tabId, expr: args.code, world: args.world }));
-      if (result && result.__error) throw new Error(result.__error);
-      return result;
+      const bt = args.tabId;
+      // 2026-11-26（Sonnet 复核）：key 统一字符串。HTTP 过来的 tabId 可能是数字也可能是字符串，
+      //   两种会变成两把锁，等于没锁。
+      const key = (bt === undefined || bt === null) ? null : String(bt);
+      // 允许单次覆盖超时，夹在 3–120 秒：合法的慢页面不该被 20 秒判死。
+      const tmo = Math.min(120000, Math.max(3000, Number(args.timeoutMs) || LEASE_MS));
+      let lease = null;
+      let guard = null;
+      if (key) {
+        const cur = tabBusy.get(key);
+        // 锁过期就允许接管，不再永久挡住后来者
+        if (cur && Date.now() <= cur.deadline) {
+          return { ok: false, busy: true, tabId: bt, elapsedMs: Date.now() - cur.t0, cmdId: cur.cmdId };
+        }
+        if (cur) tabBusy.delete(key);
+        // reject 句柄放在 lease 自己身上、在本函数内部 race —— 这样所有调用路径
+        //   （不管 /tool 有没有传 cid）都能被看门狗补一个结果，调用方不会永远挂着。
+        lease = { cmdId: cid || null, t0: Date.now(), deadline: Date.now() + tmo, reject: null };
+        guard = new Promise((_, rej) => { lease.reject = rej; });
+        guard.catch(() => {});
+        tabBusy.set(key, lease);
+      }
+      try {
+        const callP = call('eval', { tabId: args.tabId, code: args.code, world: args.world },
+          'eval', { tabId: args.tabId, expr: args.code, world: args.world });
+        // race 已判定后原 promise 若晚到，吞掉它的 reject，别变成 unhandledRejection
+        callP.catch(() => {});
+        const result = unwrap(await (guard ? Promise.race([callP, guard]) : callP));
+        if (result && result.__error) throw new Error(result.__error);
+        return result;
+      } finally {
+        // 只释放自己那把锁：迟到的旧结果不能把新主人的锁解开
+        if (key && tabBusy.get(key) === lease) tabBusy.delete(key);
+      }
     }
 
     case 'browser_get_text': {
@@ -1219,6 +1599,32 @@ async function callTool(name, args) {
       }
     }
 
+    case 'browser_eval_save': {
+      const t0 = Date.now();
+      const result = unwrap(await call('eval', { tabId: args.tabId, code: args.code, world: args.world },
+        'eval', { tabId: args.tabId, expr: args.code, world: args.world }));
+      if (result && result.__error) throw new Error(result.__error);
+      const dest = bridgeSavePath(args.path);
+      const text = typeof result === 'string' ? result : JSON.stringify(result);
+      fs.writeFileSync(dest, text, 'utf8');
+      return { ok: true, path: dest, bytes: Buffer.byteLength(text, 'utf8'), chars: text.length, elapsedMs: Date.now() - t0 };
+    }
+
+    case 'browser_call_timed': {
+      if (!args.name || typeof args.name !== 'string') throw new Error('name required');
+      if (!TOOLS.some((t) => t.name === args.name)) throw new Error('unknown tool name: ' + args.name);
+      const t0 = Date.now();
+      const r = await callTool(args.name, args.args || {});
+      const elapsedMs = Date.now() - t0;
+      let bytes = 0;
+      try { bytes = Buffer.byteLength(typeof r === 'string' ? r : JSON.stringify(r), 'utf8'); } catch {}
+      const timing = { at: new Date().toISOString(), name: args.name, elapsedMs, bytes };
+      if (args.logPath) {
+        fs.appendFileSync(bridgeSavePath(args.logPath), JSON.stringify(timing) + '\n', 'utf8');
+      }
+      return { result: r, _timing: timing };
+    }
+
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -1237,7 +1643,7 @@ function handleMCPMessage(msg) {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'opencode-browser-bridge', version: VERSION },
+          serverInfo: { name: 'browser-bridge-mcp', version: VERSION },
         },
       };
 
@@ -1397,7 +1803,7 @@ function httpJson(method, pathname, payload) {
               'x-bridge-token': BRIDGE_TOKEN,
             }
           : { 'x-bridge-token': BRIDGE_TOKEN },
-        timeout: 40000,
+        timeout: 25000,
       },
       (res) => {
         let buf = '';
@@ -1515,7 +1921,7 @@ async function handleBridgeMessage(msg) {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'opencode-browser-bridge', version: VERSION },
+          serverInfo: { name: 'browser-bridge-mcp', version: VERSION },
         },
       };
     case 'notifications/initialized':
@@ -1583,7 +1989,7 @@ function startStdioBridge() {
 //   node server.js mcp             MCP stdio bridge -> resident server
 //   node server.js list|open|...   CLI -> resident server
 
-const VERSION = '0.4.1';
+const VERSION = '0.5.0';
 
 const MODE = process.argv[2];
 

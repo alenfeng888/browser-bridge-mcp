@@ -82,10 +82,10 @@ async function pollLoop() {
       //         a 403/500 cannot turn into a tight hammering loop.
       const didWork = await pollOnce();
       lastPollBeat = Date.now();
-      if (!didWork) await sleep(1000);
+      if (!didWork) await sleep(200);
     } catch {
       lastPollBeat = Date.now();
-      await sleep(2000);
+      await sleep(300);
     }
   }
 }
@@ -148,8 +148,13 @@ async function boot(force = false) {
   }
 }
 
-chrome.runtime.onInstalled.addListener(() => boot(true));
-chrome.runtime.onStartup.addListener(() => boot(true));
+chrome.runtime.onInstalled.addListener(() => {
+  boot(true);
+  boot(true);
+});
+chrome.runtime.onStartup.addListener(() => {
+  boot(true);
+});
 
 // User activity in the browser is a free wake-up: MV3 restarts the worker to
 // deliver these, which closes most of the gap left by the 1-minute alarm
@@ -158,7 +163,8 @@ try {
   const wake = () => { startPolling(); ensureNative(); };
   chrome.tabs.onActivated.addListener(wake);
   chrome.tabs.onUpdated.addListener((_id, info) => {
-    if (info.status === 'complete') wake();
+    // Wake on both navigation start and completion so queued commands run immediately
+    if (info.status === 'complete' || info.status === 'loading') wake();
   });
   chrome.windows.onFocusChanged.addListener(wake);
 } catch (e) {
@@ -166,10 +172,17 @@ try {
 }
 
 // alarms are the only reliable MV3 wake-up; 1 minute is the minimum period.
+// 2026-11-23：SW 睡着是头号报错源（server.log 里 857 次超时）。改成 30s 周期（Chromium 允许时），
+// 每次醒来先打一次 /health 保温，再确保 poll 循环在跑；老版本夹到 60s 也不影响正确性。
 try {
-  chrome.alarms.create('bridge-keepalive', { periodInMinutes: 1 });
-  chrome.alarms.onAlarm.addListener((alarm) => {
+  try {
+    chrome.alarms.create('bridge-keepalive', { periodInMinutes: 0.5 });
+  } catch {
+    chrome.alarms.create('bridge-keepalive', { periodInMinutes: 1 });
+  }
+  chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (alarm.name !== 'bridge-keepalive') return;
+    try { await fetch(BRIDGE_HTTP + '/health', { cache: 'no-store' }); } catch {}
     boot(false);
   });
 } catch (e) {
