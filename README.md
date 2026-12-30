@@ -4,6 +4,14 @@ Let AI agents drive your **real** browser - the same instance, the same cookies,
 the same tabs you are using. Works with any stdio MCP client: **OpenCode,
 Claude Code, Cursor, ZCode, TRAE**, and anything else that speaks MCP.
 
+## What's new in v0.5.0
+
+- 7 new MCP tools: `browser_wake`, `browser_rest`, `browser_shot_cdp`,
+  `browser_shot_save`, `browser_eval_save`, `browser_call_timed`, `browser_health`.
+- CDP screenshots and large eval results can be saved straight to disk instead of
+  stuffing base64 into the AI context (whitelisted directories only).
+- MV3 service worker 30 s keepalive + queue/generation guard for fewer dropped commands.
+
 ## Why
 
 Cloud/hosted browser tools spin up a sandbox browser with no login state.
@@ -129,6 +137,13 @@ Any stdio MCP client can attach to the same server.js.
 | `browser_wait_for` | **Wait** until text / a CSS selector / a JS predicate appears. Polls a CSP-safe ISOLATED-world probe; never throws on timeout (returns `{ok:false,timeout:true}`) |
 | `browser_click_by_uid` | Click by stable `uid` (survives DOM reflow; real CDP mouse event) |
 | `browser_type_by_uid` | Click-to-focus by `uid`, then insert text (works on xterm terminals too) |
+| `browser_wake` | Keep a background/minimized tab awake via CDP focus emulation + active lifecycle |
+| `browser_rest` | Release the debugger held by `browser_wake` |
+| `browser_shot_cdp` | Screenshot via CDP `Page.captureScreenshot` even when the window is minimized |
+| `browser_shot_save` | Save a screenshot to a file (returns a small receipt, not base64) |
+| `browser_eval_save` | Evaluate JS and write the result straight to a whitelisted file path |
+| `browser_call_timed` | Call another browser tool with timing / optional JSONL log |
+| `browser_health` | Cheap health/version check (server, extension, tabs) |
 
 The `uid` fingerprint algorithm: `id=` > `name=` > `data-testid=` > `aria-label=`
 > `tx=` (text hash + DOM path). Stateless - the uid itself is the lookup key,
@@ -214,6 +229,12 @@ These are speed bumps, not defenses: any process running as you can read the
 token files and take over the browser - that is inherent to a local bridge and
 is out of scope. Residual local races (e.g. binding a port before the real
 owner) exist for the same reason.
+
+### Hardening notes (0.5.0)
+
+- File-writing tools (`browser_eval_save`, `browser_shot_save`, `browser_call_timed`
+  log) only accept paths under `<tmpdir>/browser-bridge-mcp` or extra roots listed
+  in `BRIDGE_SAVE_DIRS` (delimiter-separated). Path traversal and UNC escapes are rejected.
 
 ### Hardening notes (0.4.1)
 
