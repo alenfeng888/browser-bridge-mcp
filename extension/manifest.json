@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "OpenCode Browser Bridge",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Bridge for AI to control your real browser (same instance, same cookies).",
   "permissions": ["tabs", "scripting", "alarms", "cookies", "nativeMessaging", "debugger"],
   "host_permissions": ["<all_urls>", "http://127.0.0.1/*", "http://localhost/*"],
